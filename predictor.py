@@ -116,11 +116,37 @@ def combine(x,q,models,w):
     return out/out.sum()
 def summaries(q):
     p=probs(q);top=np.argsort(q.ravel())[-5:][::-1]
-    return {'p':p.tolist(),'score':[{'result':f'{i//11}-{i%11}','p':float(q.ravel()[i])} for i in top],'over25':float(q[(G[:,None]+G[None,:])>2].sum()),'btts':float(q[1:,1:].sum()),'goals':[float((q*G[:,None]).sum()),float((q*G[None,:]).sum())]}
+    by_outcome=[]
+    for mask in MASK:
+        i=int(np.argmax(np.where(mask,q,-1)));by_outcome.append({'result':f'{i//11}-{i%11}','p':float(q.ravel()[i])})
+    return {'p':p.tolist(),'score_by_outcome':by_outcome,'score':[{'result':f'{i//11}-{i%11}','p':float(q.ravel()[i])} for i in top],'over25':float(q[(G[:,None]+G[None,:])>2].sum()),'btts':float(q[1:,1:].sum()),'goals':[float((q*G[:,None]).sum()),float((q*G[None,:]).sum())]}
 def metrics(ps,ys):
     p=np.asarray(ps);y=np.asarray(ys);oh=np.eye(3)[y]
     return {'n':len(y),'accuracy':float((p.argmax(1)==y).mean()),'logloss':float(log_loss(y,p,labels=[0,1,2])),'brier':float(((p-oh)**2).sum(1).mean())}
+def future(m):
+    if m.get('goals') or m.get('status') in ('IN_PLAY','PAUSED','FINISHED','POSTPONED','CANCELLED','SUSPENDED'):return False
+    if m.get('utc') and m.get('status')=='TIMED':
+        try:return dt.datetime.fromisoformat(m['utc'].replace('Z','+00:00'))>NOW
+        except ValueError:return False
+    return m['date']>NOW.date().isoformat()
+def xg_validation(records,features,opt):
+    train_models=fit(records,2025)
+    val=[];test=[]
+    for m,x,q,y in records:
+        if m['season']!=2025:continue
+        f=features.get((m['date'],m['home'],m['away']))
+        if not f:continue
+        old=probs(combine(x,q,train_models,opt));new=probs(matrix(*f['lambda']))
+        (val if m['date']<'2026-01-01' else test).append((old,new,y))
+    if min(len(val),len(test))<60:return {'weight':0.,'validation_n':len(val),'test_n':len(test),'status':'campione insufficiente'}
+    def evalset(rows,w):
+        return metrics([(1-w)*a+w*b for a,b,y in rows],[y for a,b,y in rows])
+    w=min([0.,.1,.2,.3,.4,.5],key=lambda w:evalset(val,w)['logloss'])
+    b=evalset(test,0.);c=evalset(test,w)
+    passed=w>0 and c['logloss']<b['logloss'] and c['brier']<b['brier']
+    return {'weight':w if passed else 0.,'candidate_weight':w,'validation_n':len(val),'test_n':len(test),'baseline':b,'candidate':c,'status':'approvato' if passed else 'non migliorativo sul test'}
 def main():
+    global NOW
     source,api=current_source();rows=load();state,records=train(rows)
     models=fit(records,2022)
     val=[r for r in records if 2022<=r[0]['season']<2024]
@@ -132,6 +158,10 @@ def main():
     t=[combine(r[1],r[2],testmodels,opt) for r in test];y=[r[3] for r in test]
     baseline=np.bincount([r[3] for r in records if r[0]['season']<2024],minlength=3);baseline=baseline/baseline.sum()
     report={'ensemble':metrics([probs(q) for q in t],y),'baseline':metrics([baseline]*len(y),y),'models':{name:metrics([components(r[1],r[2],testmodels)[i] for r in test],y) for i,name in enumerate(['Poisson corretto','Elo','Regressione'])},'weights':opt.tolist(),'exact':float(np.mean([np.argmax(q)==r[0]['goals'][0]*11+r[0]['goals'][1] for q,r in zip(t,test)])),'top3':float(np.mean([r[0]['goals'][0]*11+r[0]['goals'][1] in np.argsort(q.ravel())[-3:] for q,r in zip(t,test)]))}
+    from advanced import Pitch
+    pitch=Pitch(NOW,team);pitch.load(rows);features=pitch.features(rows) if pitch.xg else {}
+    xg_test=xg_validation(records,features,opt) if features else {'weight':0.,'status':'dati xG non disponibili'}
+    NOW=dt.datetime.now(UTC)
     current=[m for m in rows if m['season']==2026];today=NOW.date().isoformat()
     missing=[m for m in current if m['date']<today and not m['goals'] and m.get('status') not in ['POSTPONED','CANCELLED','SUSPENDED']]
     fresh=not missing
@@ -141,11 +171,21 @@ def main():
     for m in current:
         r={k:m.get(k) for k in ['team1','team2','matchday','date','time','utc','goals','status']}
         r['id']=f"{m['matchday']}-{m['home']}-{m['away']}"
-        if fresh and not m['goals'] and m['date']>=today:
-            x,q,_=state.feat(m);r['prediction']=summaries(combine(x,q,live,opt))
+        if fresh and future(m):
+            x,q,_=state.feat(m);joint=combine(x,q,live,opt)
+            k=pitch.key_for(m);f=features.get(k);w=xg_test['weight'] if f else 0.
+            if w: joint=(1-w)*joint+w*matrix(*f['lambda'])
+            r['prediction']=summaries(joint)
+            r['prediction']['xg_weight']=w
+            if f:r['advanced']={'xg':f}
+            if k in pitch.lineups:r.setdefault('advanced',{})['lineups']=pitch.lineups[k]
+            def recent(t):
+                l=state.logs[t][-5:]
+                return {'form':['V' if z[1]>z[2] else 'N' if z[1]==z[2] else 'P' for z in l],'gf':sum(z[1] for z in l),'ga':sum(z[2] for z in l),'elo':round(state.elo[t])}
+            r['recent']=[recent(m['home']),recent(m['away'])]
         matches.append(r)
     DOCS.mkdir(exist_ok=True)
-    data={'updated':NOW.isoformat(),'source':source,'api':api,'fresh':fresh,'latest':latest,'missing':len(missing),'played':sum(m['goals'] is not None for m in current),'matches':matches,'report':report,'history_count':len(records)}
+    data={'updated':NOW.isoformat(),'source':source,'api':api,'fresh':fresh,'latest':latest,'missing':len(missing),'played':sum(m['goals'] is not None for m in current),'matches':matches,'report':report,'history_count':len(records),'advanced':{'source':'PitchAPI','status':pitch.status,'xg_matches':len(pitch.xg),'lineups':len(pitch.lineups),'validation':xg_test}}
     # Preserve pre-match snapshots; only near kickoff when exact UTC is known.
     ap=DOCS/'archive.json';archive=json.loads(ap.read_text()) if ap.exists() else {}
     if fresh:
