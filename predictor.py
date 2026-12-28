@@ -172,6 +172,17 @@ def main():
             lineup_baseline[lm.key(m)]={'p':probs(base),'expected':[float((base*G[:,None]).sum()),float((base*G[None,:]).sum())],'y':y}
     lineup_features=lm.generate(rows,pitch.historical_lineups,pitch.lineups,lineup_baseline,NOW) if lineup_baseline else {}
     lineup_test,coef=lm.validate(rows,lineup_features,lineup_baseline,metrics)
+    import v2
+    base_val=np.einsum('nmc,m->nc',vp,opt)
+    core_report,core_model,shadow_model=v2.core(records,val,test,base_val,np.stack([probs(q) for q in t]),matrix,probs,metrics)
+    try:
+        pm,cm,cups,aux_status=v2.aux_data(pitch,rows,NOW)
+        aux_features,aux_details=v2.context_features(rows,pitch,pm,cm,cups,NOW)
+    except Exception as e:
+        print('V2 dati ausiliari:',type(e).__name__)
+        aux_status={'status':'non disponibile: '+type(e).__name__};aux_features={};aux_details={}
+    aux_features['Elo dinamico xG']={k:[z] for k,z in v2.xg_elo(rows,pitch,NOW).items()}
+    extra_report,extra_coefs=v2.enrichment(records,aux_features,{k:v['p'] for k,v in lineup_baseline.items()},metrics)
     NOW=dt.datetime.now(UTC)
     current=[m for m in rows if m['season']==2026];today=NOW.date().isoformat()
     missing=[m for m in current if m['date']<today and not m['goals'] and m.get('status') not in ['POSTPONED','CANCELLED','SUSPENDED']]
@@ -185,6 +196,16 @@ def main():
         if fresh and future(m):
             x,q,_=state.feat(m);joint=combine(x,q,live,opt)
             k=pitch.key_for(m);f=features.get(k);w=xg_test['weight'] if f else 0.
+            original_joint=joint.copy()
+            if core_model is not None and not w and not lineup_test['weight']:
+                cw=core_report['weight']
+                if isinstance(core_model,v2.DC):
+                    joint=(1-cw)*joint+cw*core_model.joint(x,matrix)
+                else:
+                    p=(1-cw)*probs(joint)+cw*v2.predict(core_model,x[None,:],matrix,probs)[0]
+                    before=probs(joint)
+                    for i,mask in enumerate(MASK):joint[mask]*=p[i]/max(before[i],1e-12)
+                    joint/=joint.sum()
             if w: joint=(1-w)*joint+w*matrix(*f['lambda'])
             lineup_context=lineup_features.get(k)
             lineup_base=None;lineup_candidate=None;lineup_applied=False
@@ -203,7 +224,17 @@ def main():
             if lineup_base is not None:
                 r['prediction']['lineup_base']=lineup_base.tolist()
                 r['prediction']['lineup_candidate']=lineup_candidate.tolist()
+            r['prediction']['v2_base']=probs(original_joint).tolist()
+            r['prediction']['v2_model']=core_report['selected'] if core_model is not None and not w and not lineup_test['weight'] else None
+            shadow={}
+            if shadow_model is not None:
+                cw=core_report['candidate_weight'];shadow[core_report['selected']]=((1-cw)*probs(original_joint)+cw*v2.predict(shadow_model,x[None,:],matrix,probs)[0]).tolist()
+            for name,c in extra_coefs.items():
+                z=aux_features[name].get(k)
+                if z is not None:shadow[name]=v2.shift(probs(original_joint),z,c).tolist()
+            if shadow:r['prediction']['v2_shadow']=shadow
             if f:r['advanced']={'xg':f}
+            if k in aux_details:r.setdefault('advanced',{})['v2_context']=aux_details[k]
             if k in pitch.lineups:r.setdefault('advanced',{})['lineups']=pitch.lineups[k]
             if lineup_context:r.setdefault('advanced',{})['lineup_assessment']=lineup_context
             def recent(t):
@@ -213,6 +244,7 @@ def main():
         matches.append(r)
     DOCS.mkdir(exist_ok=True)
     data={'updated':NOW.isoformat(),'source':source,'api':api,'fresh':fresh,'latest':latest,'missing':len(missing),'played':sum(m['goals'] is not None for m in current),'matches':matches,'report':report,'history_count':len(records),'advanced':{'source':'PitchAPI','status':pitch.status,'xg_matches':len(pitch.xg),'lineups':len(pitch.lineups),'historical_lineups':len(pitch.historical_lineups),'validation':xg_test,'lineup_validation':lineup_test}}
+    data['v2']={'core':core_report,'auxiliary':extra_report,'coverage':aux_status,'note':'I moduli con copertura limitata restano sperimentali; i confronti retrospettivi non equivalgono a una verifica in tempo reale.'}
     # Preserve pre-match snapshots; only near kickoff when exact UTC is known.
     ap=DOCS/'archive.json';archive=json.loads(ap.read_text()) if ap.exists() else {}
     if fresh:
