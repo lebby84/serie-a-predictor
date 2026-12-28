@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/update.yml', 'predictor.py', 'advanced.py', 'docs/index.html']
+    paths: ['.github/workflows/update.yml', 'predictor.py', 'advanced.py', 'lineup_model.py', 'docs/index.html']
   schedule:
     - cron: '7,37 * * * *'
 permissions:

@@ -10,7 +10,7 @@ class Pitch:
         self.now=now; self.normalize=normalize
         self.key=os.environ.get('PITCH_API_KEY')
         self.status='chiave non configurata' if not self.key else 'in attesa di verifica'
-        self.cache={};self.matches={}; self.xg={};self.lineups={}
+        self.cache={};self.matches={}; self.xg={};self.lineups={};self.historical_lineups={}
         self.lock=threading.Lock();self.last=0.
         if CACHE.exists():
             try:self.cache=json.loads(CACHE.read_text())
@@ -48,8 +48,28 @@ class Pitch:
                     seen.add(sid);counts[tid]+=1;vals[tid]+=v
             h=m['home_team']['id'];a=m['away_team']['id']
             if counts[h] and counts[a]: xg=[round(vals[h],4),round(vals[a],4)]
-        self.cache[key]={'xg':xg,'retry_after':(self.now+dt.timedelta(days=1)).isoformat()}
+        self.cache.setdefault(key,{}).update({'xg':xg,'retry_after':(self.now+dt.timedelta(days=1)).isoformat()})
         return key,xg
+    def _parse_lineups(self,v,m,confirmed_only=False):
+        if not v or v.get('match_id')!=m['id']:return None
+        if v.get('home_team',{}).get('id')!=m['home_team']['id'] or v.get('away_team',{}).get('id')!=m['away_team']['id']:return None
+        sides=[]
+        for name in ('home','away'):
+            side=v.get(name,{})
+            starters=side.get('starters',[])
+            ids=[p.get('player_id') for p in starters]
+            if len(starters)!=11 or not all(ids) or len(set(ids))!=11 or not isinstance(side.get('confirmed'),bool):return None
+            if confirmed_only and not side['confirmed']:return None
+            sides.append({'confirmed':side['confirmed'],'formation':side.get('formation'),'starters':[p['name'] for p in starters],'ids':ids})
+        return sides
+    def _read_lineup(self,m):
+        key=m['id'];prev=self.cache.get(key,{})
+        if prev.get('lineup') is not None:return key,prev['lineup']
+        if prev.get('lineup_retry_after','')>self.now.isoformat():return key,None
+        raw=self.request('/matches/'+key+'/lineups')
+        lineup=self._parse_lineups(raw,m,True)
+        self.cache.setdefault(key,{}).update({'lineup':lineup,'lineup_retry_after':(self.now+dt.timedelta(days=1)).isoformat()})
+        return key,lineup
     def load(self,rows):
         if not self.key:return
         try:
@@ -76,6 +96,9 @@ class Pitch:
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
                 result=dict(pool.map(self._read_xg,[x for _,x in finished]))
             self.xg={k:result[x['id']] for k,x in finished if result.get(x['id']) is not None}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                lineups=dict(pool.map(self._read_lineup,[x for _,x in finished]))
+            self.historical_lineups={k:lineups[x['id']] for k,x in finished if lineups.get(x['id']) is not None}
             CACHE.parent.mkdir(exist_ok=True)
             CACHE.write_text(json.dumps(self.cache,ensure_ascii=False,separators=(',',':')))
             self.status='attiva' if self.xg else 'nessun xG storico verificato'
@@ -86,13 +109,8 @@ class Pitch:
                 if not x or not 0<hours<=48 or start<=dt.datetime.now(dt.timezone.utc):continue
                 v=self.request('/matches/'+x['id']+'/lineups')
                 if not v or v.get('match_id')!=x['id'] or start<=dt.datetime.now(dt.timezone.utc):continue
-                sides=[]
-                for name in ('home','away'):
-                    side=v.get(name,{})
-                    starters=side.get('starters',[])
-                    if len(starters)!=11 or not isinstance(side.get('confirmed'),bool):break
-                    sides.append({'confirmed':side['confirmed'],'formation':side.get('formation'),'starters':[s['name'] for s in starters]})
-                if len(sides)==2:self.lineups[k]=sides
+                sides=self._parse_lineups(v,x)
+                if sides:self.lineups[k]=sides
         except Exception as e:
             self.status='integrazione non disponibile: '+type(e).__name__
     def features(self,rows):

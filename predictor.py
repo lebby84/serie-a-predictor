@@ -161,6 +161,16 @@ def main():
     from advanced import Pitch
     pitch=Pitch(NOW,team);pitch.load(rows);features=pitch.features(rows) if pitch.xg else {}
     xg_test=xg_validation(records,features,opt) if features else {'weight':0.,'status':'dati xG non disponibili'}
+    import lineup_model as lm
+    lineup_baseline={}
+    if pitch.historical_lineups:
+        m25=fit(records,2025);m26=fit(records,2026)
+        for m,x,q,y in records:
+            if m['season']<2025:continue
+            base=combine(x,q,m25 if m['season']==2025 else m26,opt)
+            lineup_baseline[lm.key(m)]={'p':probs(base),'expected':[float((base*G[:,None]).sum()),float((base*G[None,:]).sum())],'y':y}
+    lineup_features=lm.generate(rows,pitch.historical_lineups,pitch.lineups,lineup_baseline,NOW) if lineup_baseline else {}
+    lineup_test,coef=lm.validate(rows,lineup_features,lineup_baseline,metrics)
     NOW=dt.datetime.now(UTC)
     current=[m for m in rows if m['season']==2026];today=NOW.date().isoformat()
     missing=[m for m in current if m['date']<today and not m['goals'] and m.get('status') not in ['POSTPONED','CANCELLED','SUSPENDED']]
@@ -175,17 +185,33 @@ def main():
             x,q,_=state.feat(m);joint=combine(x,q,live,opt)
             k=pitch.key_for(m);f=features.get(k);w=xg_test['weight'] if f else 0.
             if w: joint=(1-w)*joint+w*matrix(*f['lambda'])
+            lineup_context=lineup_features.get(k)
+            lineup_base=None;lineup_candidate=None;lineup_applied=False
+            if lineup_context and coef is not None and not w:
+                lineup_base=probs(joint)
+                lineup_candidate=lm.adjusted(lineup_base,lineup_context['features'],coef)
+                # The retrospective validation uses actual starting XI only.
+                # A predicted XI remains a clearly labeled scenario until we
+                # have prospective validation; never silently mix it in.
+                if lineup_test['weight'] and lineup_context['confirmed']:
+                    for i,mask in enumerate(MASK):joint[mask]*=lineup_candidate[i]/max(lineup_base[i],1e-12)
+                    joint/=joint.sum();lineup_applied=True
             r['prediction']=summaries(joint)
             r['prediction']['xg_weight']=w
+            r['prediction']['lineup_applied']=lineup_applied
+            if lineup_base is not None:
+                r['prediction']['lineup_base']=lineup_base.tolist()
+                r['prediction']['lineup_candidate']=lineup_candidate.tolist()
             if f:r['advanced']={'xg':f}
             if k in pitch.lineups:r.setdefault('advanced',{})['lineups']=pitch.lineups[k]
+            if lineup_context:r.setdefault('advanced',{})['lineup_assessment']=lineup_context
             def recent(t):
                 l=state.logs[t][-5:]
                 return {'form':['V' if z[1]>z[2] else 'N' if z[1]==z[2] else 'P' for z in l],'gf':sum(z[1] for z in l),'ga':sum(z[2] for z in l),'elo':round(state.elo[t])}
             r['recent']=[recent(m['home']),recent(m['away'])]
         matches.append(r)
     DOCS.mkdir(exist_ok=True)
-    data={'updated':NOW.isoformat(),'source':source,'api':api,'fresh':fresh,'latest':latest,'missing':len(missing),'played':sum(m['goals'] is not None for m in current),'matches':matches,'report':report,'history_count':len(records),'advanced':{'source':'PitchAPI','status':pitch.status,'xg_matches':len(pitch.xg),'lineups':len(pitch.lineups),'validation':xg_test}}
+    data={'updated':NOW.isoformat(),'source':source,'api':api,'fresh':fresh,'latest':latest,'missing':len(missing),'played':sum(m['goals'] is not None for m in current),'matches':matches,'report':report,'history_count':len(records),'advanced':{'source':'PitchAPI','status':pitch.status,'xg_matches':len(pitch.xg),'lineups':len(pitch.lineups),'historical_lineups':len(pitch.historical_lineups),'validation':xg_test,'lineup_validation':lineup_test}}
     # Preserve pre-match snapshots; only near kickoff when exact UTC is known.
     ap=DOCS/'archive.json';archive=json.loads(ap.read_text()) if ap.exists() else {}
     if fresh:
@@ -196,15 +222,21 @@ def main():
                 hours=(min(kick)-NOW).total_seconds()/3600
                 if 0<hours<=8:
                     for m in group:
-                        if m.get('prediction'): archive.setdefault(m['id']+'-8h',{'at':NOW.isoformat(),'stage':'8h giornata','id':m['id'],'prediction':m['prediction']})
+                        if m.get('prediction'): archive.setdefault(m['id']+'-8h',{'at':NOW.isoformat(),'stage':'8h giornata','id':m['id'],'prediction':m['prediction'],'lineup_context':m.get('advanced',{}).get('lineups'),'lineup_assessment':m.get('advanced',{}).get('lineup_assessment')})
         for m in matches:
             if m.get('prediction') and m.get('utc'):
                 hours=(dt.datetime.fromisoformat(m['utc'].replace('Z','+00:00'))-NOW).total_seconds()/3600
                 for horizon in [2,.75]:
-                    if 0<hours<=horizon:archive.setdefault(m['id']+f'-{horizon}h',{'at':NOW.isoformat(),'stage':f'{horizon}h partita','id':m['id'],'prediction':m['prediction']})
+                    if 0<hours<=horizon:archive.setdefault(m['id']+f'-{horizon}h',{'at':NOW.isoformat(),'stage':f'{horizon}h partita','id':m['id'],'prediction':m['prediction'],'lineup_context':m.get('advanced',{}).get('lineups'),'lineup_assessment':m.get('advanced',{}).get('lineup_assessment')})
     for snapshot in archive.values():
         for m in matches:
-            if m['id']==snapshot['id'] and m['goals']:snapshot['goals']=m['goals'];break
+            if m['id']==snapshot['id'] and m['goals']:
+                snapshot['goals']=m['goals']
+                original=next((x for x in current if x['matchday']==m['matchday'] and x['team1']==m['team1'] and x['team2']==m['team2']),None)
+                if original:
+                    actual=pitch.historical_lineups.get(pitch.key_for(original))
+                    if actual:snapshot.setdefault('actual_lineup',actual)
+                break
     ap.write_text(json.dumps(archive,ensure_ascii=False))
     data['archive']=list(archive.values())
     (DOCS/'data.json').write_text(json.dumps(data,ensure_ascii=False))
