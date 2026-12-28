@@ -27,6 +27,7 @@ def roundnum(m):
 def load():
     ret=[]
     for p in sorted(DATA.glob('*.json')):
+        if not re.fullmatch(r"\d{4}-\d{2}",p.stem):continue
         y=int(p.stem[:4])
         for m in json.loads(p.read_text())['matches']:
             if m.get('date'):
