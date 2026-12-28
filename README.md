@@ -1,0 +1,11 @@
+# Serie A Predictor 2026/27
+Motore statistico Python indipendente da AI/crediti, dashboard statica responsive e workflow GitHub Actions. Archivio storico OpenFootball CC0. Il modello usa una regressione Poisson dinamica con correzione euristica per risultati bassi (non il fit Dixon-Coles completo), Elo e regressione logistica; i pesi sono scelti sul 2022–24. Test indipendente 2024–26, 750 incontri disponibili (10 mancanti). Non sono implementati infortuni, titolari e xG.
+## Installazione cloud
+1. Creare un repository GitHub pubblico vuoto, caricare tutti i file e cartelle incluse quelle nascoste (.github). GitHub Pages Settings → Pages → Source: GitHub Actions.
+2. Registrare un account gratuito su https://www.football-data.org/client/register e verificare che la Serie A 2026/27 sia accessibile; verificare i termini applicabili al proprio uso pubblico. In Settings → Secrets and variables → Actions creare FOOTBALL_DATA_TOKEN, senza pubblicare il token. Il sito attribuisce la fonte; non conservare dati del provider dopo cessazione del servizio.
+3. Actions → Serie A Predictor → Run workflow. Attendere il deploy e utilizzare il link in Settings → Pages.
+Il workflow viene pianificato due volte all'ora; ritardi del servizio possibili. I calcoli vengono bloccati se risultano partite precedenti ancora prive di esito. Le previsioni sono salvate senza riscrivere gli snapshot originari a circa 8 ore prima della prima gara della giornata, e circa 2 ore e 45 minuti prima della gara ove gli orari UTC siano disponibili. Non sono disponibili informazioni sulle formazioni. Il calcolo usa lo stato sportivo prima del giorno corrente, per coerenza con il backtesting.
+## Esecuzione locale (opzionale)
+pip install -r requirements.txt; python predictor.py; python -m http.server 8000 --directory docs
+## Limiti
+GitHub Actions standard e Pages sono gratuiti per repository pubblici, ma possono subire ritardi, limitazioni o sospensioni. Non inserire dati personali nel repository. Il token gratuito rispetto alla stagione corrente deve essere verificato. Il dataset OpenFootball attuale non ha risultati aggiornati: la prima compilazione sospende correttamente le previsioni. Il backtest è basato su date e non su snapshot originali immutabili delle fonti.
