@@ -140,36 +140,24 @@ def aux_data(pitch,rows,now):
     try:cache=json.loads(path.read_text())
     except Exception:cache={}
     if not pitch.key:return {},{}, {},{'status':'chiave non configurata'}
-    players=cache.setdefault('players',{});coaches=cache.setdefault('coaches',{});cups=cache.setdefault('cups',{})
+    cache.pop('players',None);players=cache.setdefault('players_chain',{});coaches=cache.setdefault('coaches',{});cups=cache.setdefault('cups',{})
     hist=[(k,m) for k,m in pitch.matches.items() if k in pitch.historical_lineups]
     retry=(now-dt.timedelta(days=1)).isoformat()
-    def parse_stats(raw):
-        if isinstance(raw,dict):raw=raw.get('players',raw.get('items'))
-        if not isinstance(raw,list):return None
+    def parse_stats(raw,mid):
+        if not isinstance(raw,dict) or raw.get('match_id')!=mid:return None
         result={}
-        def scan(x,d):
-            if isinstance(x,list):
-                for v in x:scan(v,d)
-            elif isinstance(x,dict):
-                k=x.get('key');v=x.get('value')
-                if isinstance(k,str) and isinstance(v,(int,float)) and math.isfinite(v) and v>=0:d[k.lower().replace('_','')]=float(v)
-                for k,v in x.items():
-                    if isinstance(v,(dict,list)):scan(v,d)
-        for p in raw:
+        for p in raw.get('players',[]):
             if not isinstance(p,dict):continue
-            ref=p.get('player');pid=ref.get('id') if isinstance(ref,dict) else None;d={};scan(p.get('stats'),d)
-            def get(*keys):
-                return next((d[k] for k in keys if k in d),None)
-            mins=get('minutesplayed','minutes','minsplayed')
-            if pid and mins is not None and 0<mins<=130:
-                vals=[get('goals'),get('assists'),get('expectedgoals','xg'),get('expectedassists','xa')]
-                # Goals/assists often omitted when zero; keep missing xG/xA distinct.
-                result[pid]=[mins,*vals]
+            ref=p.get('player');pid=ref.get('id') if isinstance(ref,dict) else None
+            mins=p.get('minutes_played');creation=p.get('creation') or {}
+            chain=creation.get('xg_chain');xag=creation.get('xag')
+            if pid and isinstance(mins,(int,float)) and 0<mins<=130 and isinstance(chain,(int,float)) and math.isfinite(chain) and chain>=0:
+                result[pid]=[float(mins),float(chain),float(xag) if isinstance(xag,(int,float)) and math.isfinite(xag) and xag>=0 else None]
         return result if len(result)>=20 else None
     def load_one(pair):
         k,m=pair;mid=m['id'];p=players.get(mid,{});c=coaches.get(mid,{})
         if 'data' not in p or (p['data'] is None and p.get('at','')<retry):
-            p={'data':parse_stats(pitch.request('/matches/'+mid+'/players')),'at':now.isoformat()}
+            p={'data':parse_stats(pitch.request('/matches/'+mid+'/advanced/players'),mid),'at':now.isoformat()}
         if 'data' not in c or (c['data'] is None and c.get('at','')<retry):
             v=pitch.request('/matches/'+mid+'/lineups');s=None
             if pitch._parse_lineups(v,m,True):
@@ -182,8 +170,9 @@ def aux_data(pitch,rows,now):
     cat=pitch.request('/leagues') or {}; comps=[]
     for l in cat.get('leagues',[]):
         n=l.get('name','').lower()
-        if n in ('champions league','uefa champions league','europa league','uefa europa league','conference league','uefa conference league','uefa europa conference league','coppa italia') and (('uefa' in n or l.get('country_code','').upper() in ('EU','EUR','EUROPE','INT','INTERNATIONAL','WORLD','IT','ITA','ITALY'))):
+        if n in ('champions league','uefa champions league','europa league','uefa europa league','conference league','uefa conference league','uefa europa conference league','coppa italia') :
             comps.append(l)
+    comps=[l for l in comps if sum(z.get('name','').lower()==l.get('name','').lower() for z in comps)==1]
     dates=defaultdict(set);cover=[]
     for l in comps:
         for s in ('2025/2026','2026/2027'):
@@ -230,12 +219,8 @@ def context_features(rows,pitch,pm,cm,cups,now):
                     for pid in side['ids']:
                         hist=player[pid][-10:];minutes=sum(z[0] for z in hist)
                         if minutes<180:continue
-                        # Only use xG+xA when both reported in previous matches;
-                        # shrink goal/assist contribution, no invented zeros.
-                        usable=[z for z in hist if z[3] is not None and z[4] is not None]
-                        mins=sum(z[0] for z in usable)
-                        if mins<180:continue
-                        vals.append(90*sum(z[3]+z[4] for z in usable)/(mins+270))
+                        # xG chain per 90: chance involvement, shrunk toward zero.
+                        vals.append(90*sum(z[1] for z in hist)/(minutes+270))
                     if len(vals)>=7:strength.append((sum(vals)/len(vals),len(vals)))
                 if len(strength)==2:
                     att[k]=[5*(strength[0][0]-strength[1][0])];details.setdefault(k,{})['player_attack']=[list(z) for z in strength]
@@ -246,4 +231,4 @@ def context_features(rows,pitch,pm,cm,cups,now):
             for i,t in enumerate((m['home'],m['away'])):
                 league[t].append(date);coach[t].append(cm.get(k,[None,None])[i])
             for pid,z in pm.get(k,{}).items():player[pid].append(z)
-    return {'Riposo e coppe':fat,'Cambio allenatore recente':change,'Contributo offensivo XI':att},details
+    return {'Riposo e coppe':fat,'Cambio allenatore recente':change,'Contributo offensivo XI (xG chain)':att},details
