@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/update.yml']
+    paths: ['.github/workflows/update.yml', 'predictor.py', 'advanced.py', 'docs/index.html']
   schedule:
     - cron: '7,37 * * * *'
 permissions:
@@ -29,11 +29,13 @@ jobs:
       - run: python predictor.py
         env:
           FOOTBALL_DATA_TOKEN: ${{ secrets.FOOTBALL_DATA_TOKEN }}
+          PITCH_API_KEY: ${{ secrets.PITCH_API_KEY }}
       - name: Save prediction archive
         run: |
           git config user.name "predictor-bot"
           git config user.email "predictor-bot@users.noreply.github.com"
           git add docs/archive.json
+          if [ -f data/pitch_cache.json ]; then git add data/pitch_cache.json; fi
           git diff --cached --quiet || (git commit -m "Archive pre-match forecasts" && git push)
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
