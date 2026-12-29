@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/update.yml', 'predictor.py', 'advanced.py', 'lineup_model.py', 'v2.py', 'requirements.txt', 'docs/index.html']
+    paths: ['.github/workflows/update.yml', 'predictor.py', 'advanced.py', 'lineup_model.py', 'v2.py', 'maintenance.py', 'requirements.txt', 'docs/index.html']
   schedule:
     - cron: '7,37 * * * *'
 permissions:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -26,8 +26,9 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-      - run: pip install -r requirements.txt
-      - run: python predictor.py
+      - run: pip install --retries 5 --timeout 30 -r requirements.txt
+      - name: Run predictor with bounded recovery
+        run: python maintenance.py
         env:
           OPENBLAS_NUM_THREADS: '2'
           OMP_NUM_THREADS: '2'

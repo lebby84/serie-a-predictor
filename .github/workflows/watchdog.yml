@@ -1,0 +1,32 @@
+name: Serie A Watchdog
+on:
+  workflow_run:
+    workflows: ["Serie A Predictor"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [watchdog.py, .github/workflows/watchdog.yml]
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: serie-a-watchdog
+  cancel-in-progress: false
+jobs:
+  recover:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Review and recover
+        run: python3 watchdog.py
+        env:
+          GH_TOKEN: ${{ github.token }}
